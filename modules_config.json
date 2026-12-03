@@ -4,18 +4,8 @@
     "color": true,
     "file": ""
   },
-  "chat_logger": {
-    "filename": "chat.log"
-  },
   "auto_login": {
     "register": false
-  },
-  "combat": {
-    "range": 3.0,
-    "cooldown_ms": 650,
-    "check_every_ticks": 1,
-    "debug": false,
-    "debug_every_ticks": 10
   },
   "auto_eat": {
     "threshold": 17,
@@ -30,28 +20,5 @@
     "max_dist": 10,
     "follow_keywords": ["за мной", "!follow", "иди за мной"],
     "stop_keywords": ["стой", "!stop", "стоп"]
-  },
-  "woodcutter": {
-    "radius": 32,
-    "max_blocks": 32,
-    "timeout": 300,
-    "command_radius": 10,
-    "report_every": 5,
-    "report_chat": true,
-    "auto_drop": true,
-    "verbose_distance": false,
-    "chop_keywords": ["руби", "руби дерево", "руби деревья", "!chop", "дерево", "деревья"],
-    "stop_keywords": [
-      "стой", "стоп", "!stop",
-      "закончи", "закончи рубить",
-      "закончи рубку", "закончи рубку дерева", "закончи рубку деревьев",
-      "хватит", "хватит рубить"
-    ],
-    "drop_keywords": [
-      "скинь дерево", "скинь брёвна", "скинь бревна",
-      "выкинь дерево", "выкинь брёвна", "выкинь бревна",
-      "выбрось дерево", "выбрось брёвна",
-      "!drop", "!toss"
-    ]
   }
 }
