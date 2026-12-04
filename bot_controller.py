@@ -35,6 +35,9 @@ class BotController:
         self._tasks: set[asyncio.Task] = set()
         self._ticker_task: asyncio.Task | None = None
         self._connected = False
+        #: Вход в play-состояние. На серверах с капчей login приходит,
+        #: а spawn задерживается до прохождения проверки человеком.
+        self._logged_in = False
         self._pathfinder_ready = False
         self._last_error: str | None = None
         self._start_pending = False
@@ -63,6 +66,11 @@ class BotController:
         # {id(module): {event: handler}}
         self._module_handlers: dict[int, dict[str, Any]] = {}
         self._module_event_handlers: dict[int, Any] = {}
+
+        #: Обработчик выгрузки модуля устанавливает main.py. Ядро не
+        #: импортирует ModuleManager и не знает имён конкретных модулей.
+        self._module_unload_handler: Any = None
+        self._pending_unloads: set[str] = set()
 
     # ==================== свойства ====================
     @property
@@ -248,6 +256,7 @@ class BotController:
         self._start_pending = True
         self._user_stopped = False
         self._connected = False
+        self._logged_in = False
         self._pathfinder_ready = False
         self._last_stats_signature = None
         self._disconnect_reason = None
@@ -275,12 +284,14 @@ class BotController:
         await self._bridge.start()
         log.info("Node-процесс запущен", "bridge")
 
+        self._bridge.on("login",            self._on_login)
         self._bridge.on("spawn",            self._on_spawn)
         self._bridge.on("end",              self._on_end)
         self._bridge.on("kicked",           self._on_kicked)
         self._bridge.on("error",            self._on_error)
         self._bridge.on("death",            self._on_death)
         self._bridge.on("chat",             self._on_chat)
+        self._bridge.on("message",          self._on_server_message)
         self._bridge.on("player_join",      self._on_player_join)
         self._bridge.on("player_leave",     self._on_player_leave)
         self._bridge.on("status",           self._on_status)
@@ -306,7 +317,10 @@ class BotController:
             raise RuntimeError(f"connect: {e}") from e
 
         deadline = _time.monotonic() + 60.0
-        while not self._connected and _time.monotonic() < deadline:
+        while (
+            not (self._connected or self._logged_in)
+            and _time.monotonic() < deadline
+        ):
             if self._start_error:
                 log.error(f"соединение закрыто: {self._start_error}", "connect")
                 raise RuntimeError(f"соединение закрыто: {self._start_error}")
@@ -316,9 +330,20 @@ class BotController:
                 raise RuntimeError(f"соединение закрыто: {msg}")
             await asyncio.sleep(0.1)
 
+        if not (self._connected or self._logged_in):
+            log.error("нет входа за 60 сек", "connect")
+            raise RuntimeError(
+                f"нет входа за 60 сек: {self._last_error or 'timeout'}"
+            )
         if not self._connected:
-            log.error("нет spawn за 60 сек", "connect")
-            raise RuntimeError(f"нет spawn за 60 сек: {self._last_error or 'timeout'}")
+            # Например, капча: вход выполнен, но сервер ещё не заспавнил
+            # игрока. Не рвём соединение — человек может пройти проверку
+            # позже, и тогда придёт spawn.
+            log.warn(
+                "вход выполнен, spawn задерживается (возможно, капча) — "
+                "соединение остаётся активным",
+                "connect",
+            )
 
         self._ticker_task = asyncio.create_task(self._tick_loop(), name="bot-tick")
         log.info("tick-цикл запущен", "controller")
@@ -327,7 +352,7 @@ class BotController:
 
     async def stop(self, user_initiated: bool = False):
         was_running = self.is_running
-        was_connected = self._connected
+        was_connected = self._connected or self._logged_in
         if user_initiated:
             # Чтобы авто-реконнект не «воскресил» бота после ручного п.2.
             self._user_stopped = True
@@ -799,6 +824,7 @@ class BotController:
     def _mark_disconnected(self) -> None:
         """Единая точка «связи нет»: флаги + сброс кэша."""
         self._connected = False
+        self._logged_in = False
         self._pathfinder_ready = False
         self._reset_state()
 
@@ -818,7 +844,7 @@ class BotController:
                         c.close()
                 except Exception:
                     pass
-            return
+            return None
         if len(self._tasks) >= MAX_BOT_TASKS:
             # Лимит достигнут: закрываем и обёртку, и исходную корутину,
             # иначе Python сообщит «coroutine was never awaited».
@@ -829,7 +855,7 @@ class BotController:
                 except Exception:
                     pass
             log.debug(f"лимит задач ({MAX_BOT_TASKS}) — задача пропущена", "task")
-            return
+            return None
         try:
             task = self._loop.create_task(coro)
         except RuntimeError:
@@ -840,9 +866,10 @@ class BotController:
                         c.close()
                 except Exception:
                     pass
-            return
+            return None
         self._tasks.add(task)
         task.add_done_callback(self._on_task_done)
+        return task
 
     # ==================== модули ====================
     def register_module(self, module: BaseModule):
@@ -855,7 +882,7 @@ class BotController:
         handlers: dict[str, Any] = {}
         for event in (
             "load", "unload", "connected", "disconnected", "spawn",
-            "health_change", "chat", "death", "tick", "stopped",
+            "health_change", "chat", "message", "death", "tick", "stopped",
             "player_join", "player_leave",
         ):
             base = getattr(BaseModule, f"on_{event}", None)
@@ -877,9 +904,63 @@ class BotController:
     def is_module_loaded(self, name: str) -> bool:
         return any(getattr(m, "name", None) == name for m in self.modules)
 
+    def set_module_unload_handler(self, handler) -> None:
+        """Установить обработчик выгрузки (обычно ``ModuleManager.unload``)."""
+        self._module_unload_handler = handler
+
+    def request_module_unload(self, name: str, delay: float = 0.0) -> bool:
+        """Попросить ядро выгрузить модуль, не останавливая бота.
+
+        Модуль может вызвать метод из своего хука: выгрузка идёт отдельной
+        задачей, чтобы текущий обработчик успел завершиться. Повторный
+        запрос для того же модуля игнорируется до конца выгрузки.
+        """
+        name = (name or "").strip()
+        if not name or self._module_unload_handler is None or not self._loop:
+            return False
+        if name in self._pending_unloads or not self.is_module_loaded(name):
+            return False
+        try:
+            delay = max(0.0, float(delay))
+        except (TypeError, ValueError):
+            delay = 0.0
+
+        self._pending_unloads.add(name)
+        task = self._spawn_task(self._run_module_unload(name, delay))
+        if task is None:
+            self._pending_unloads.discard(name)
+            return False
+        return True
+
+    async def _run_module_unload(self, name: str, delay: float):
+        try:
+            if delay:
+                await asyncio.sleep(delay)
+            handler = self._module_unload_handler
+            if handler is None:
+                return
+            result = handler(name, force=True)
+            if asyncio.iscoroutine(result):
+                await result
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.error(f"unload {name}: {e}", "module")
+        finally:
+            self._pending_unloads.discard(name)
+
     # ==================== события Node ====================
+    def _on_login(self, data):
+        """Вход в play-состояние (spawn может задержаться из-за капчи)."""
+        self._logged_in = True
+        log.event(
+            "login",
+            f"{data.get('username')} ({data.get('version')}) — ожидаю spawn",
+        )
+
     def _on_spawn(self, data):
         self._connected = True
+        self._logged_in = True
         # Node сообщает, удалось ли настроить Movements: если нет,
         # pathfinder-команды заведомо упадут, и модули должны это знать.
         self._pathfinder_ready = bool(data.get("pathfinder_ready", True))
@@ -955,6 +1036,28 @@ class BotController:
         if message:
             log.chat(username, message)
         self._spawn_task(self._dispatch("chat", username, message))
+
+    def _on_server_message(self, data):
+        """Системное сообщение сервера с необязательными clickEvent-ссылками."""
+        text = data.get("text")
+        if not isinstance(text, str):
+            text = str(text or "")
+        text = text[:4096]
+
+        position = data.get("position")
+        if not isinstance(position, str):
+            position = ""
+
+        links: list[str] = []
+        raw_links = data.get("links")
+        if isinstance(raw_links, list):
+            for link in raw_links[:32]:
+                if isinstance(link, str) and link:
+                    links.append(link[:1024])
+
+        if not text.strip() and not links:
+            return
+        self._spawn_task(self._dispatch("message", text, position, links))
 
     def _on_player_join(self, data):
         username = data.get("username") or "?"

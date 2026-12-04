@@ -46,6 +46,9 @@ const LIMITS = {
   maxDist: 32,
   followDistance: 16,
   line: 256 * 1024,   // максимальная длина JSON-строки от Python
+  links: 32,          // максимум ссылок из одного сообщения
+  linkLength: 1024,   // максимум символов в одной ссылке
+  messageText: 4096,  // максимум текста системного сообщения
 };
 
 function clampNumber(value, def, min, max) {
@@ -67,6 +70,40 @@ function validPos(pos) {
     && Number.isFinite(Number(pos.x))
     && Number.isFinite(Number(pos.y))
     && Number.isFinite(Number(pos.z));
+}
+
+// Собрать URL из clickEvent (open_url) в компонентах сообщения.
+// В чат-компонентах ссылка часто скрыта за текстом «нажмите здесь»,
+// поэтому одного messagestr недостаточно.
+function collectClickUrls(node, out = new Set(), depth = 0, seen = new Set()) {
+  if (!node || typeof node !== 'object' || depth > 16 || seen.has(node)) {
+    return out;
+  }
+  if (out.size >= LIMITS.links) return out;
+  seen.add(node);
+
+  // Исходный JSON Minecraft использует clickEvent.value, а
+  // minecraft-protocol отдаёт разобранный компонент в snake_case:
+  // click_event.url. Поддерживаем оба варианта.
+  for (const click of [node.clickEvent, node.click_event]) {
+    if (!click || typeof click !== 'object') continue;
+    if (click.action && click.action !== 'open_url') continue;
+    const raw = typeof click.value === 'string' ? click.value : click.url;
+    if (typeof raw !== 'string') continue;
+    const url = raw.trim();
+    if (/^https?:\/\//i.test(url) && out.size < LIMITS.links) {
+      out.add(url.slice(0, LIMITS.linkLength));
+    }
+  }
+
+  for (const key of Object.keys(node)) {
+    if (key === 'clickEvent' || key === 'click_event') continue;
+    const value = node[key];
+    if (value && typeof value === 'object') {
+      collectClickUrls(value, out, depth + 1, seen);
+    }
+  }
+  return out;
 }
 
 function requireBot() {
@@ -264,6 +301,13 @@ async function cmd_connect(p) {
     handler(...args);
   });
 
+  // Вход в play-состояние. На серверах с капчей spawn может не прийти,
+  // пока человек не пройдёт проверку, но соединение уже установлено.
+  on('login', () => sendEvent('login', {
+    version: self.version,
+    username: self.username,
+  }));
+
   self.once('spawn', () => {
     if (bot !== self) return;
     try {
@@ -331,6 +375,25 @@ async function cmd_connect(p) {
   on('error', (e) => sendEvent('error', { error: String(e) }));
   on('death', () => sendEvent('death', {}));
   on('chat', (u, m) => sendEvent('chat', { username: u, message: m }));
+  // Системные сообщения (в т.ч. ссылки на капчу) не попадают в 'chat':
+  // он строится по legacy-шаблону «Игрок: текст». Передаём их отдельно,
+  // вместе со ссылками из clickEvent. Позиция 'chat' уже обработана выше.
+  on('messagestr', (text, position, jsonMsg) => {
+    if (position === 'chat') return;
+    const plain = String(text || '');
+    let links = [];
+    try {
+      const json = jsonMsg && jsonMsg.json ? jsonMsg.json : jsonMsg;
+      links = Array.from(collectClickUrls(json));
+    } catch (e) {}
+    // Сервер шлёт пустые системные строки — незачем гонять их в Python.
+    if (!plain.trim() && links.length === 0) return;
+    sendEvent('message', {
+      text: plain.slice(0, LIMITS.messageText),
+      position: String(position || ''),
+      links,
+    });
+  });
   on('playerJoined', (pl) => sendEvent('player_join', { username: pl.username }));
   on('playerLeft', (pl) => sendEvent('player_leave', { username: pl.username }));
 

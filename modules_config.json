@@ -15,6 +15,22 @@
     "delay": 5.0,
     "max_attempts": 10
   },
+  "captcha_watcher": {
+    "url_regex": "(?:https?://)?(?:www\\.)?captcha\\.reallyworld\\.(?:ru|me)[^\\s<>\"']*",
+    "success_patterns": [
+      "капч\\w*\\s+(?:успешно\\s+)?пройден",
+      "проверк\\w*\\s+(?:успешно\\s+)?пройден",
+      "вы\\s+(?:успешно\\s+)?прошли\\s+проверку",
+      "успешно\\s+прошли\\s+капчу",
+      "пройден\\w*\\s+(?:успешно\\s+)?(?:капч|проверк)\\w*",
+      "проверк\\w*\\s+(?:успешно\\s+)?завершен\\w*",
+      "captcha\\s+(?:passed|solved|completed)",
+      "verification\\s+(?:successful|complete|passed)"
+    ],
+    "unload_after": 900.0,
+    "unload_on_spawn": true,
+    "unload_delay": 3.0
+  },
   "follow_player": {
     "distance": 2,
     "max_dist": 10,
